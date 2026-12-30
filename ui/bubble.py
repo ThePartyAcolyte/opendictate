@@ -148,7 +148,9 @@ class BubbleWindow:
         i18n: Any,
         on_toggle_record_pause: Optional[Callable[[], None]] = None,
         on_send: Optional[Callable[[], None]] = None,
-        on_cancel: Optional[Callable[[], None]] = None
+        on_cancel: Optional[Callable[[], None]] = None,
+        on_retry: Optional[Callable[[], None]] = None,
+        on_use_local: Optional[Callable[[], None]] = None
     ) -> None:
         """Initialize floating overlay bubble window.
 
@@ -158,12 +160,16 @@ class BubbleWindow:
             on_toggle_record_pause: Optional callback for record/pause button.
             on_send: Optional callback for send button.
             on_cancel: Optional callback for cancel button.
+            on_retry: Optional callback to retry cloud transcription immediately.
+            on_use_local: Optional callback to manually switch to local Whisper.
         """
         self.config = config
         self.i18n = i18n
         self.on_toggle_record_pause = on_toggle_record_pause
         self.on_send = on_send
         self.on_cancel = on_cancel
+        self.on_retry = on_retry
+        self.on_use_local = on_use_local
 
         # Interactive Mode & Text Collapse State
         self.interactive_mode: bool = False
@@ -282,6 +288,35 @@ class BubbleWindow:
         self.box.pack_start(self.header_box, False, False, 0)
 
         # ---------------------------------------------------------
+        # Connection Error Action Bar (Retry / Use Local)
+        # ---------------------------------------------------------
+        self.error_action_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.error_action_box.set_name("bubble-error-actions")
+        self.error_action_box.set_margin_left(10)
+        self.error_action_box.set_margin_right(10)
+        self.error_action_box.set_margin_top(2)
+        self.error_action_box.set_margin_bottom(2)
+        self.error_action_box.set_no_show_all(True)
+
+        self.btn_retry = Gtk.Button(label=self.i18n.t("btn_retry_now"))
+        self.btn_retry.set_name("bubble-btn-retry")
+        self.btn_retry.set_image(Gtk.Image.new_from_icon_name("view-refresh-symbolic", Gtk.IconSize.BUTTON))
+        self.btn_retry.set_always_show_image(True)
+        self.btn_retry.set_tooltip_text(self.i18n.t("tooltip_retry_now"))
+        self.btn_retry.connect("clicked", lambda _: self.on_retry() if self.on_retry else None)
+        self.error_action_box.pack_start(self.btn_retry, True, True, 0)
+
+        self.btn_use_local = Gtk.Button(label=self.i18n.t("btn_use_local"))
+        self.btn_use_local.set_name("bubble-btn-local")
+        self.btn_use_local.set_image(Gtk.Image.new_from_icon_name("computer-symbolic", Gtk.IconSize.BUTTON))
+        self.btn_use_local.set_always_show_image(True)
+        self.btn_use_local.set_tooltip_text(self.i18n.t("tooltip_use_local"))
+        self.btn_use_local.connect("clicked", lambda _: self.on_use_local() if self.on_use_local else None)
+        self.error_action_box.pack_start(self.btn_use_local, True, True, 0)
+
+        self.box.pack_start(self.error_action_box, False, False, 0)
+
+        # ---------------------------------------------------------
         # Text Preview Area
         # ---------------------------------------------------------
         self.text_buffer = Gtk.TextBuffer()
@@ -339,17 +374,30 @@ class BubbleWindow:
             font-family: monospace;
         }
 
-        #bubble-btn-record, #bubble-btn-send, #bubble-btn-cancel, #bubble-btn-toggle {
+        #bubble-btn-record, #bubble-btn-send, #bubble-btn-cancel, #bubble-btn-toggle,
+        #bubble-btn-retry, #bubble-btn-local {
             background-color: rgba(255, 255, 255, 0.07);
             border-radius: 16px;
-            padding: 4px 6px;
+            padding: 4px 8px;
             color: #ffffff;
             border: 1px solid rgba(255, 255, 255, 0.1);
             transition: all 120ms ease;
+            font-size: 12px;
         }
-        #bubble-btn-record:hover, #bubble-btn-send:hover, #bubble-btn-cancel:hover, #bubble-btn-toggle:hover {
+        #bubble-btn-record:hover, #bubble-btn-send:hover, #bubble-btn-cancel:hover, #bubble-btn-toggle:hover,
+        #bubble-btn-retry:hover, #bubble-btn-local:hover {
             background-color: rgba(255, 255, 255, 0.18);
             border-color: rgba(255, 255, 255, 0.25);
+        }
+        #bubble-btn-retry {
+            background-color: rgba(92, 141, 246, 0.30);
+            border-color: rgba(92, 141, 246, 0.70);
+            color: #9ec5ff;
+        }
+        #bubble-btn-local {
+            background-color: rgba(243, 156, 18, 0.28);
+            border-color: rgba(243, 156, 18, 0.65);
+            color: #f8d27a;
         }
         #bubble-btn-record.recording {
             background-color: rgba(235, 77, 75, 0.35);
@@ -634,6 +682,8 @@ class BubbleWindow:
             return
 
         self.state = "RECORDING"
+        self.error_action_box.hide()
+        self.btn_record_pause.show()
         self.start_time = start_time or time.time()
         self.total_paused_time = total_paused_time
         self.pause_start_time = None
@@ -714,6 +764,8 @@ class BubbleWindow:
             return
 
         self.state = "PROCESSING"
+        self.error_action_box.hide()
+        self.btn_record_pause.show()
         self.waveform.set_indeterminate(True)
         if not self.pulse_timer_id:
             self.pulse_timer_id = GLib.timeout_add(40, lambda: (self.waveform.update_pulse(), True)[1])
@@ -770,10 +822,46 @@ class BubbleWindow:
         self.target_text = text
         self._start_timers()
 
+    def show_connection_error_state(self, status_text: str = "", detail_text: str = "") -> None:
+        """Configure layout for CONNECTION_ERROR state with Retry, Use Local, and Cancel controls."""
+        if self.config.get("hide_bubble", False):
+            return
+
+        self._stop_timers()
+        self.state = "CONNECTION_ERROR"
+        self.waveform.set_indeterminate(False)
+        self.waveform.reset_levels()
+
+        self.lbl_status.set_text(status_text or self.i18n.t("connection_lost_title"))
+        self.btn_retry.set_label(self.i18n.t("btn_retry_now"))
+        self.btn_use_local.set_label(self.i18n.t("btn_use_local"))
+
+        if detail_text:
+            self.displayed_text = detail_text
+            self.target_text = detail_text
+            self.queue_words.clear()
+            self._update_text_buffer()
+
+        self.header_box.show_all()
+        self.btn_record_pause.hide()
+        self.btn_send.hide()
+        self.btn_cancel.show()
+        self.error_action_box.set_no_show_all(False)
+        self.error_action_box.show_all()
+        self.error_action_box.set_no_show_all(True)
+        self.text_view_scroll.show()
+        self.window.show()
+
+    def update_connection_error_countdown(self, status_text: str) -> None:
+        """Update the countdown label while in CONNECTION_ERROR state."""
+        if self.state == "CONNECTION_ERROR":
+            self.lbl_status.set_text(status_text)
+
     def hide(self) -> None:
         """Hide the GTK bubble window and reset animation state."""
         self._stop_timers()
         self.state = "IDLE"
+        self.error_action_box.hide()
         self.displayed_text = ""
         self.target_text = ""
         self.queue_words.clear()

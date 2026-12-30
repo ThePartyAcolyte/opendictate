@@ -67,8 +67,35 @@ def main() -> None:
         cmd = "toggle-ai"
     elif "--toggle-autosend" in sys.argv:
         cmd = "toggle-autosend"
+    elif "--send-enter" in sys.argv:
+        cmd = "send-enter"
+    elif "--send-message" in sys.argv:
+        idx = sys.argv.index("--send-message")
+        if len(sys.argv) < idx + 2:
+            print("Usage: opendictate --send-message <text> [--send-mode paste|enter|auto]")
+            sys.exit(1)
+        text = sys.argv[idx + 1]
+        mode = ""
+        if "--send-mode" in sys.argv:
+            m_idx = sys.argv.index("--send-mode")
+            if len(sys.argv) < m_idx + 2 or sys.argv[m_idx + 1] not in ("paste", "enter", "auto"):
+                print("Usage: opendictate --send-message <text> [--send-mode paste|enter|auto]")
+                sys.exit(1)
+            mode = sys.argv[m_idx + 1]
+        cmd = f"send-message:{json.dumps({'text': text, 'mode': mode})}"
+    elif "--set-send-mode" in sys.argv:
+        idx = sys.argv.index("--set-send-mode")
+        if len(sys.argv) >= idx + 2 and sys.argv[idx + 1] in ("paste", "enter", "auto"):
+            cmd = f"set-send-mode:{sys.argv[idx + 1]}"
+        else:
+            print("Usage: opendictate --set-send-mode <paste|enter|auto>")
+            sys.exit(1)
     elif "--toggle-realtime" in sys.argv:
         cmd = "toggle-realtime"
+    elif "--retry-cloud" in sys.argv:
+        cmd = "retry-cloud"
+    elif "--use-local" in sys.argv:
+        cmd = "use-local"
     elif "--set-config" in sys.argv:
         idx = sys.argv.index("--set-config")
         if len(sys.argv) >= idx + 3:
@@ -167,8 +194,66 @@ def main() -> None:
         cmd = "check-updates"
     elif "--update" in sys.argv or "update" in sys.argv:
         cmd = "update-dialog"
+    elif "--status" in sys.argv or "status" in sys.argv or "--dbus-status" in sys.argv:
+        try:
+            res = subprocess.run([
+                "gdbus", "call", "--session",
+                "--dest", "org.kirulab.OpenDictate",
+                "--object-path", "/org/kirulab/OpenDictate",
+                "--method", "org.kirulab.OpenDictate.GetStatus"
+            ], capture_output=True, text=True, timeout=2.0)
+            if res.returncode == 0:
+                print(res.stdout.strip())
+            else:
+                print(f"Error querying D-Bus status: {res.stderr.strip()}")
+        except Exception as e:
+            print(f"Error querying D-Bus: {e}")
+        sys.exit(0)
+    elif "--dbus-reserve" in sys.argv:
+        idx = sys.argv.index("--dbus-reserve")
+        app_name = sys.argv[idx + 1] if len(sys.argv) > idx + 1 and not sys.argv[idx + 1].startswith("-") else "CLI Test"
+        hide_bubble = "--hide-bubble" in sys.argv
+        arg = f"{{'app_name': <'{app_name}'>, 'hide_bubble': <{str(hide_bubble).lower()}>}}"
+        try:
+            res = subprocess.run([
+                "gdbus", "call", "--session",
+                "--dest", "org.kirulab.OpenDictate",
+                "--object-path", "/org/kirulab/OpenDictate",
+                "--method", "org.kirulab.OpenDictate.ReserveCaptureSession",
+                arg
+            ], capture_output=True, text=True, timeout=2.0)
+            print(res.stdout.strip() if res.returncode == 0 else res.stderr.strip())
+        except Exception as e:
+            print(f"Error: {e}")
+        sys.exit(0)
+    elif "--dbus-release" in sys.argv:
+        idx = sys.argv.index("--dbus-release")
+        sid = sys.argv[idx + 1] if len(sys.argv) > idx + 1 else ""
+        arg = f"'{sid}'"
+        try:
+            res = subprocess.run([
+                "gdbus", "call", "--session",
+                "--dest", "org.kirulab.OpenDictate",
+                "--object-path", "/org/kirulab/OpenDictate",
+                "--method", "org.kirulab.OpenDictate.ReleaseReservedSession",
+                arg
+            ], capture_output=True, text=True, timeout=2.0)
+            print("Session released." if res.returncode == 0 else res.stderr.strip())
+        except Exception as e:
+            print(f"Error: {e}")
+        sys.exit(0)
+    elif "--dbus-monitor" in sys.argv:
+        print("Monitoring org.kirulab.OpenDictate D-Bus signals (Ctrl+C to quit)...")
+        try:
+            subprocess.run([
+                "gdbus", "monitor", "--session",
+                "--dest", "org.kirulab.OpenDictate"
+            ])
+        except KeyboardInterrupt:
+            pass
+        sys.exit(0)
     else:
-        print("Usage: opendictate [--start|--quit|--record|--pause|--cancel|--send|--finish-normal|--finish-ai|--settings|--settings-gtk|--wizard|--wizard-gtk|--check-updates|--update|--toggle-bubble|--toggle-record-send|--toggle-ai|--toggle-autosend|--toggle-realtime|--cycle-model]")
+        print("Usage: opendictate [--start|--quit|--record|--pause|--cancel|--send|--send-message <text> [--send-mode paste|enter|auto]|--send-enter|--set-send-mode <paste|enter|auto>|--status|--dbus-reserve|--dbus-release|--dbus-monitor|--finish-normal|--finish-ai|--settings|--settings-gtk|--wizard|--wizard-gtk|--check-updates|--update|--toggle-bubble|--toggle-record-send|--toggle-ai|--toggle-autosend|--toggle-realtime|--cycle-model]")
         sys.exit(0)
 
     if cmd == "start":

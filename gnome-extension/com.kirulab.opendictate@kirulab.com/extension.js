@@ -300,24 +300,44 @@ class OpenDictateIndicator extends PanelMenu.Button {
         let labels = {
             "en": {
                 autosend: "Auto-Send (Enter)",
+                sendMode: "Send Mode",
+                modePaste: "Paste in Input",
+                modeEnter: "Send with Enter",
+                modeAuto: "Auto-Send",
+                sendEnter: "↵ Send (Enter)",
                 ai: "AI Cleanup",
                 settings: "⚙️ Settings",
                 quit: "Quit OpenDictate"
             },
             "es": {
                 autosend: "Enviar Automático (Enter)",
+                sendMode: "Modo de Envío",
+                modePaste: "Pegar en la entrada",
+                modeEnter: "Usar Enter para enviar",
+                modeAuto: "Enviar automáticamente",
+                sendEnter: "↵ Enviar (Enter)",
                 ai: "Limpieza con IA",
                 settings: "⚙️ Configuración",
                 quit: "Salir de OpenDictate"
             },
             "de": {
                 autosend: "Auto-Senden (Enter)",
+                sendMode: "Sendemodus",
+                modePaste: "In Eingabe einfügen",
+                modeEnter: "Mit Enter senden",
+                modeAuto: "Automatisch senden",
+                sendEnter: "↵ Senden (Enter)",
                 ai: "KI-Bereinigung",
                 settings: "⚙️ Einstellungen",
                 quit: "OpenDictate beenden"
             },
             "fr": {
                 autosend: "Envoi automatique (Entrée)",
+                sendMode: "Mode d'envoi",
+                modePaste: "Coller dans l'entrée",
+                modeEnter: "Envoyer avec Entrée",
+                modeAuto: "Envoyer automatiquement",
+                sendEnter: "↵ Envoyer (Entrée)",
                 ai: "Nettoyage IA",
                 settings: "⚙️ Paramètres",
                 quit: "Quitter OpenDictate"

@@ -444,7 +444,7 @@ class SettingsTUI(App):
 
                         with Horizontal(classes="field-row"):
                             yield Label("Pausar multimedia (MPRIS):", classes="field-label")
-                            yield Switch(value=bool(self.cfg.get("pause_media", True)), id="sw_mpris")
+                            yield Switch(value=bool(self.cfg.get("auto_pause_media", True)), id="sw_mpris")
 
                         with Horizontal(classes="field-row"):
                             yield Label("Ocultar burbuja flotante:", classes="field-label")
@@ -745,7 +745,7 @@ class SettingsTUI(App):
         self.cfg["ui_language"] = self.query_one("#sel_language", Select).value
         self.cfg["auto_send"] = self.query_one("#sw_autosend", Switch).value
         self.cfg["restore_window_focus"] = self.query_one("#sw_focus", Switch).value
-        self.cfg["pause_media"] = self.query_one("#sw_mpris", Switch).value
+        self.cfg["auto_pause_media"] = self.query_one("#sw_mpris", Switch).value
         self.cfg["hide_bubble"] = self.query_one("#sw_hide_bubble", Switch).value
 
         # Omarchy desktop indicator mode

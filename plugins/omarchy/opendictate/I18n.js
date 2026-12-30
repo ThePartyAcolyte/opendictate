@@ -194,7 +194,12 @@ var STRINGS = {
     "toast_fallback_network_error": "Fallo de conexión a Internet con Gemini. Se utilizó el motor local y se cambió a Whisper Local.",
     "toast_fallback_service_unavailable": "Servidores de Gemini no disponibles. Se utilizó el motor local y se cambió a Whisper Local.",
     "toast_fallback_generic": "Error con Gemini Live. Se utilizó el motor local y se cambió a Whisper Local.",
-    "toast_gemini_recovered_cloud": "Conexión con Gemini restablecida. Transcripción completada en la nube."
+    "toast_gemini_recovered_cloud": "Conexión con Gemini restablecida. Transcripción completada en la nube.",
+    "lbl_send_mode": "Modo de Envío",
+    "opt_send_paste": "Pegar",
+    "opt_send_enter": "Enter",
+    "opt_send_auto": "Automático",
+    "btn_send_enter": "Enviar (Enter)"
   },
 
   "en": {
@@ -389,7 +394,12 @@ var STRINGS = {
     "toast_fallback_network_error": "Internet connection error with Gemini. Used local engine and switched to Local Whisper.",
     "toast_fallback_service_unavailable": "Gemini servers unavailable. Used local engine and switched to Local Whisper.",
     "toast_fallback_generic": "Error with Gemini Live. Used local engine and switched to Local Whisper.",
-    "toast_gemini_recovered_cloud": "Gemini connection restored. Transcription completed in the cloud."
+    "toast_gemini_recovered_cloud": "Gemini connection restored. Transcription completed in the cloud.",
+    "lbl_send_mode": "Send Mode",
+    "opt_send_paste": "Paste",
+    "opt_send_enter": "Enter",
+    "opt_send_auto": "Auto",
+    "btn_send_enter": "Send (Enter)"
   },
 
   "de": {
@@ -571,7 +581,12 @@ var STRINGS = {
     "toast_fallback_network_error": "Internetverbindungsfehler zu Gemini. Lokales Modul verwendet und beibehalten.",
     "toast_fallback_service_unavailable": "Gemini-Server nicht verfügbar. Lokales Modul verwendet und beibehalten.",
     "toast_fallback_generic": "Fehler bei Gemini Live. Lokales Modul verwendet und beibehalten.",
-    "toast_gemini_recovered_cloud": "Gemini-Verbindung wiederhergestellt. Transkription in der Cloud abgeschlossen."
+    "toast_gemini_recovered_cloud": "Gemini-Verbindung wiederhergestellt. Transkription in der Cloud abgeschlossen.",
+    "lbl_send_mode": "Sendemodus",
+    "opt_send_paste": "Einfügen",
+    "opt_send_enter": "Enter",
+    "opt_send_auto": "Auto",
+    "btn_send_enter": "Senden (Enter)"
   },
 
   "fr": {
@@ -753,7 +768,12 @@ var STRINGS = {
     "toast_fallback_network_error": "Erreur de connexion Internet avec Gemini. Moteur local utilisé et conservé.",
     "toast_fallback_service_unavailable": "Serveurs Gemini indisponibles. Moteur local utilisé et conservé.",
     "toast_fallback_generic": "Erreur avec Gemini Live. Moteur local utilisé et conservé.",
-    "toast_gemini_recovered_cloud": "Connexion à Gemini rétablie. Transcription terminée dans le cloud."
+    "toast_gemini_recovered_cloud": "Connexion à Gemini rétablie. Transcription terminée dans le cloud.",
+    "lbl_send_mode": "Mode d'envoi",
+    "opt_send_paste": "Coller",
+    "opt_send_enter": "Entrée",
+    "opt_send_auto": "Auto",
+    "btn_send_enter": "Envoyer (Entrée)"
   }
 };
 

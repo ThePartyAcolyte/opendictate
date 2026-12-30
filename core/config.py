@@ -21,8 +21,11 @@ CONFIG_PATH = os.path.expanduser("~/.config/opendictate/config.json")
 DEFAULT_CONFIG: Dict[str, Any] = {
     "api_key": "",
     "ai_enabled": False,
+    "auto_send": False,
+    "send_mode": "paste",
     "model": "gemma-4-26b-a4b-it",
     "restore_window_focus": False,
+    "auto_pause_media": True,
     "realtime_mode": True,
     "chunk_silence_duration": 0.85,
     "chunk_max_duration": 30.0,
@@ -62,6 +65,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "stt_backend": "local_whisper",
     "gemini_live_mode": "SMART",
     "gemini_live_model": "gemini-3.5-transcribe-live",
+    "gemini_retry_interval_seconds": 5,
+    "gemini_retry_max_interval_seconds": 60,
     "llm_thinking_level": "minimal",
     "voice_commands_enabled": False,
     "voice_command_threshold": 0.70,
@@ -217,14 +222,19 @@ class ConfigManager:
                 logging.error(f"Error migrating legacy config.json: {e}", exc_info=True)
 
         # Load from SQLite database
+        db_keys = set()
         try:
             with sqlite3.connect(self.db_path) as conn:
                 cursor = conn.cursor()
                 cursor.execute("SELECT key, value FROM global_settings")
                 for row in cursor.fetchall():
+                    db_keys.add(row[0])
                     cfg[row[0]] = json.loads(row[1])
         except Exception as e:
             logging.error(f"Error loading configuration from DB: {e}", exc_info=True)
+
+        if "send_mode" not in db_keys or cfg.get("send_mode") not in ("paste", "enter", "auto"):
+            cfg["send_mode"] = "auto" if cfg.get("auto_send", False) else "paste"
 
         # Load API key securely from keyring with retry and cache protection
         cfg["api_key"] = self._get_api_key_safe()
@@ -423,6 +433,6 @@ WHISPER_MODELS_LIST = [
 GEMINI_MODELS_LIST = [
     ("gemini-3.1-flash-live-preview", "Predeterminado Live API / Limpieza en tiempo real"),
     ("gemma-4-26b-a4b-it", "Capa gratuita en Google AI Studio (REST)"),
-    ("gemini-2.5-flash", "Razonamiento avanzado para prompts complejos"),
+    ("gemini-3.8-flash", "Razonamiento avanzado para prompts complejos"),
     ("gemini-2.5-flash-lite", "Ultra bajo costo y mínima latencia"),
 ]

@@ -58,8 +58,9 @@ if os.path.exists(shell_path):
         bar = data.setdefault("bar", {}).setdefault("layout", {})
         exists = any(
             isinstance(item, dict) and item.get("id") == "com.kirulab.opendictate"
-            for sec in ["left", "center", "right"]
-            for item in bar.get(sec, [])
+            for sec_items in bar.values()
+            if isinstance(sec_items, list)
+            for item in sec_items
         )
         if not exists:
             # Insert at the beginning of the right section by default

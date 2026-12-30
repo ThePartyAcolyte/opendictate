@@ -91,11 +91,25 @@ class DictationDaemon:
 
         self.state: str = "IDLE"
         self.next_action: Optional[str] = None
+        self._force_enter_on_next_paste: bool = False
         self.last_original_text: str = ""
         self.current_text: str = ""
         self.confirmed_text: str = ""
         self.last_transcribed_time: float = 0.0
         self.transcribe_lock = threading.Lock()
+        self.pending_cloud_audio_bytes: Optional[bytes] = None
+        self.retry_timer_id: Optional[int] = None
+        self.retry_countdown: int = 0
+        self.retry_attempt: int = 0
+        self.connection_error_type: str = ""
+        self._reconnecting_live_stream: bool = False
+        self._last_live_recovery_time: float = 0.0
+        self._last_speech_active_time: float = 0.0
+        self._live_watchdog_timer_id: Optional[int] = None
+        self._live_session_start_time: float = 0.0
+        self._live_session_audio_start_idx: int = 0
+        self._live_committed_segments: List[str] = []
+        self._live_silence_start_time: float = 0.0
 
         self.start_time: float = 0.0
         self.pause_start_time: float = 0.0
@@ -126,7 +140,9 @@ class DictationDaemon:
             i18n=self.i18n,
             on_toggle_record_pause=self.action_record,
             on_send=self.action_send,
-            on_cancel=self.action_cancel
+            on_cancel=self.action_cancel,
+            on_retry=self.action_retry_cloud,
+            on_use_local=self.action_use_local
         )
         if self.config.get("hide_bubble", False):
             self.bubble.hide()
@@ -157,6 +173,8 @@ class DictationDaemon:
             "toggle-record-send": lambda: GLib.idle_add(self.action_record),
             "finish-normal": lambda: GLib.idle_add(self.action_finish_normal),
             "finish-ai": lambda: GLib.idle_add(self.action_finish_ai),
+            "retry-cloud": lambda: GLib.idle_add(self.action_retry_cloud),
+            "use-local": lambda: GLib.idle_add(self.action_use_local),
             "quit": lambda: GLib.idle_add(self.quit_app),
             "settings": lambda: GLib.idle_add(self.open_config_window),
             "wizard": lambda: GLib.idle_add(self.open_wizard_window),
@@ -169,6 +187,9 @@ class DictationDaemon:
             "delete-profile:": lambda p: GLib.idle_add(self._handle_delete_profile, p),
             "pause-voice-listener": lambda: GLib.idle_add(self._pause_voice_listener_by_ui),
             "resume-voice-listener": lambda: GLib.idle_add(self._resume_voice_listener_by_ui),
+            "send-message:": lambda p: GLib.idle_add(self._handle_send_message_ipc, p),
+            "send-enter": lambda: GLib.idle_add(self.send_message, "", "enter"),
+            "set-send-mode:": lambda p: GLib.idle_add(self._handle_set_send_mode, p),
         }
         self.ipc = IPCServer(self.ipc_handlers)
         threading.Thread(target=self.ipc.start, daemon=True).start()
@@ -184,6 +205,7 @@ class DictationDaemon:
             on_reserve_capture=self._dbus_reserve_capture_session,
             on_release_reserved=self._dbus_release_reserved_session,
             on_get_status=self._dbus_get_status,
+            on_send_message=self._dbus_send_message,
         )
         self.dbus_service.start()
 
@@ -304,6 +326,8 @@ class DictationDaemon:
                 status_text = self.i18n.t("ready", self.engine.model_size)
         elif key == "recording" and backend == "gemini_live":
             status_text = self.i18n.t("status_gemini_recording")
+        elif self.state == "CONNECTION_ERROR":
+            status_text = self.i18n.t("status_connection_error", seconds=self.retry_countdown)
         else:
             status_text = self.i18n.t(key)
 
@@ -347,6 +371,7 @@ class DictationDaemon:
             "level": getattr(self.audio, "audio_level", 0.0),
             "ai_enabled": self.config.get("ai_enabled", False),
             "autosend_enabled": self.config.get("auto_send", False),
+            "send_mode": self._get_send_mode(),
             "autopause_enabled": self.config.get("auto_pause_media", True),
             "voice_commands_enabled": self.config.get("voice_commands_enabled", False),
             "mic_health": self.saturation_detector.current_state,
@@ -354,6 +379,9 @@ class DictationDaemon:
             "hide_bubble": self.config.get("hide_bubble", False),
             "restore_window_focus": self.config.get("restore_window_focus", False),
             "send_status": getattr(self, "send_status", "idle"),
+            "retry_in_seconds": self.retry_countdown if self.state == "CONNECTION_ERROR" else 0,
+            "retry_attempt": self.retry_attempt if self.state == "CONNECTION_ERROR" else 0,
+            "connection_error_type": self.connection_error_type if self.state == "CONNECTION_ERROR" else "",
             "start_time": self.start_time,
             "pause_start_time": self.pause_start_time,
             "total_paused_time": self.total_paused_time,
@@ -431,23 +459,21 @@ class DictationDaemon:
         app_name = str(options.get("app_name") or "App Externa")
         accent_color = str(options.get("accent_color") or "#FF5500")
 
-        # Evict previous reservation if a new UUID was submitted
+        # 1. Absolute protection: Reject reservation if mic is actively capturing or processing
+        if self.state in ["RECORDING", "PAUSED", "TRANSCRIBING", "CLEANING"]:
+            logging.warning(
+                f"Rejecting ReserveCaptureSession for '{app_name}' (session_id='{session_id}'): "
+                f"Microphone is actively busy (state='{self.state}')"
+            )
+            return ""
+
+        # 2. Evict previous idle reservation if a new UUID was submitted
         if self.reserved_dbus_session:
             old_sid = self.reserved_dbus_session.get("session_id")
             if old_sid and old_sid != session_id:
                 logging.info(f"Evicting previous reserved session '{old_sid}' in favor of new reservation '{session_id}' ({app_name})")
                 self.dbus_service.emit_session_cancelled(old_sid)
                 self.dbus_service.emit_session_reservation_released(old_sid)
-
-        # Evict active recording if another app claims the mic
-        if self.state in ["RECORDING", "PAUSED"] and self.active_dbus_session_id and self.active_dbus_session_id != session_id:
-            old_active = self.active_dbus_session_id
-            logging.info(f"Aborting audio capture of evicted session '{old_active}' for new reservation '{session_id}'")
-            self.dbus_service.emit_session_cancelled(old_active)
-            self.audio.stop_recording()
-            self.active_dbus_session_id = None
-            self.state = "IDLE"
-            self.media.resume_media()
 
         logging.info(f"D-Bus ReserveCaptureSession armed: session_id='{session_id}', app='{app_name}', color='{accent_color}'")
         self.reserved_dbus_session = {
@@ -474,14 +500,24 @@ class DictationDaemon:
 
     def _dbus_get_status(self) -> dict:
         """Return daemon status dictionary for GetStatus D-Bus method."""
+        is_busy = self.state in ["RECORDING", "PAUSED", "TRANSCRIBING", "CLEANING"]
+        send_mode = self.config.get("send_mode")
+        if send_mode not in ("paste", "enter", "auto"):
+            send_mode = "auto" if self.config.get("auto_send", False) else "paste"
         return {
             "state": self.state,
+            "is_busy": is_busy,
             "active_dbus_session": self.active_dbus_session_id,
             "reserved_session": self.reserved_dbus_session,
             "model": self.engine.model_size,
             "stt_backend": self.config.get("stt_backend", "local_whisper"),
             "ai_enabled": self.config.get("ai_enabled", False),
+            "send_mode": send_mode,
         }
+
+    def _dbus_send_message(self, text: str, mode: str) -> bool:
+        """Handle SendMessage D-Bus method by injecting text/Enter into active window."""
+        return self.send_message(text, mode)
 
     def _handle_save_profile(self, payload: str) -> None:
         """Handle saving an app profile over IPC."""
@@ -522,6 +558,10 @@ class DictationDaemon:
                 except ValueError:
                     val = val_str
             self.config[key] = val
+            if key == "send_mode" and str(val) in ("paste", "enter", "auto"):
+                self.config["auto_send"] = str(val) in ("auto", "enter")
+            elif key == "auto_send":
+                self.config["send_mode"] = "auto" if bool(val) else "paste"
             self.config_manager.save_config(self.config, explicit_api_key_update=(key == "api_key"))
             self.on_config_saved(self.config)
             self.export_state(force=True)
@@ -533,11 +573,30 @@ class DictationDaemon:
             if isinstance(updates, dict):
                 has_api_key = "api_key" in updates
                 self.config.update(updates)
+                if "send_mode" in updates and updates["send_mode"] in ("paste", "enter", "auto"):
+                    self.config["auto_send"] = updates["send_mode"] in ("auto", "enter")
+                elif "auto_send" in updates:
+                    self.config["send_mode"] = "auto" if bool(updates["auto_send"]) else "paste"
                 self.config_manager.save_config(self.config, explicit_api_key_update=has_api_key)
                 self.on_config_saved(self.config)
                 self.export_state(force=True)
         except Exception as e:
             logging.error(f"Error handling set-json IPC command: {e}")
+
+    def _handle_set_send_mode(self, mode: str) -> None:
+        """Handle set-send-mode IPC command."""
+        self._apply_send_mode(mode)
+
+    def _handle_send_message_ipc(self, payload: str) -> None:
+        """Handle send-message IPC command with JSON payload {'text': str, 'mode': str}."""
+        try:
+            data = json.loads(payload)
+            if isinstance(data, dict):
+                text = str(data.get("text", ""))
+                mode = str(data.get("mode", ""))
+                self.send_message(text, mode)
+        except Exception as e:
+            logging.error(f"Error handling send-message IPC command: {e}")
 
     def quit_app(self) -> None:
         """Export OFFLINE state telemetry, clean up resources, and exit process cleanly."""
@@ -780,17 +839,30 @@ class DictationDaemon:
                 if self._idle_voice_proc == active_proc:
                     self._stop_idle_voice_command_listener_locked()
 
+    def _combine_live_segments(self, current_text: str = "") -> str:
+        """Combine finalized rollover segments with current active Live session text."""
+        parts = [s for s in self._live_committed_segments if s]
+        if current_text and current_text.strip():
+            parts.append(current_text.strip())
+        return " ".join(parts).strip()
+
     def _on_live_interim_text(self, interim: str) -> None:
-        """Render speculative live partial transcription in OSD bubble."""
+        """Render speculative live partial transcription in OSD bubble and broadcast via D-Bus."""
         if self.state in ["RECORDING", "TRANSCRIBING"]:
             display = f"{self.confirmed_text} {interim}".strip() if self.confirmed_text else interim
-            self.bubble.set_live_text(display)
+            if not bool(self.dbus_session_options.get("hide_bubble", False)):
+                self.bubble.set_live_text(display)
+            if self.active_dbus_session_id:
+                self.dbus_service.emit_interim_text(self.active_dbus_session_id, display)
 
     def _on_live_final_text(self, final_text: str) -> None:
-        """Update confirmed transcript from Gemini Live STT."""
+        """Update confirmed transcript from Gemini Live STT and broadcast via D-Bus."""
         if self.state in ["RECORDING", "TRANSCRIBING"]:
-            self.confirmed_text = final_text
-            self.bubble.set_live_text(self.confirmed_text)
+            self.confirmed_text = self._combine_live_segments(final_text)
+            if not bool(self.dbus_session_options.get("hide_bubble", False)):
+                self.bubble.set_live_text(self.confirmed_text)
+            if self.active_dbus_session_id:
+                self.dbus_service.emit_interim_text(self.active_dbus_session_id, self.confirmed_text)
 
     def _on_live_stt_error(self, err: Exception) -> None:
         """Handle Live STT connection error."""
@@ -828,6 +900,7 @@ class DictationDaemon:
             self.active_dbus_session_id = self.reserved_dbus_session["session_id"]
             self.dbus_session_options = self.reserved_dbus_session.get("options", {})
             logging.info(f"Binding active recording to armed reserved D-Bus session='{self.active_dbus_session_id}'")
+            self.dbus_service.emit_session_started(self.active_dbus_session_id)
 
         self.state = "RECORDING"
         self.start_time = time.time()
@@ -839,7 +912,8 @@ class DictationDaemon:
         self.vad_segmenter.update_config(self.config)
 
         self.resolve_bubble_mode()
-        if not self.config.get("hide_bubble", False):
+        hide_bubble = self.config.get("hide_bubble", False) or bool(self.dbus_session_options.get("hide_bubble", False))
+        if not hide_bubble:
             self.bubble.show_recording_state(start_time=self.start_time, total_paused_time=self.total_paused_time)
 
         self.tray.set_daemon_state("RECORDING")
@@ -853,16 +927,152 @@ class DictationDaemon:
 
         if use_gemini_live:
             api_key = self.config.get("api_key", "").strip()
+            self._reconnecting_live_stream = False
+            self._last_speech_active_time = time.monotonic()
+            self._live_session_start_time = time.monotonic()
+            self._live_session_audio_start_idx = 0
+            self._live_committed_segments = []
+            self._live_silence_start_time = 0.0
             self.gemini_live_engine.start_session(
                 api_key=api_key,
                 config=self.config,
                 on_interim_text=lambda interim: GLib.idle_add(self._on_live_interim_text, interim),
                 on_final_text=lambda final_text: GLib.idle_add(self._on_live_final_text, final_text),
-                on_error=lambda err: GLib.idle_add(self._on_live_stt_error, err)
+                on_error=lambda err: GLib.idle_add(self._on_live_stt_error, err),
+                on_stream_stalled=lambda reason: GLib.idle_add(self._recover_stalled_live_stream, reason)
             )
+            if self._live_watchdog_timer_id:
+                GLib.source_remove(self._live_watchdog_timer_id)
+            self._live_watchdog_timer_id = GLib.timeout_add_seconds(1, self._check_live_stream_health)
         elif self.config.get("realtime_mode", True):
             self.streaming_thread = threading.Thread(target=self._streaming_transcriber_loop, daemon=True)
             self.streaming_thread.start()
+
+    def _check_live_stream_health(self) -> bool:
+        """Check proactive VAD rollover (120s + 1.0s silence, 180s cap) and 10s speech-stall watchdog."""
+        if self.state not in ["RECORDING", "PAUSED"]:
+            self._live_watchdog_timer_id = None
+            return False
+
+        if (
+            self.state == "RECORDING"
+            and self.config.get("stt_backend", "local_whisper") == "gemini_live"
+            and not self._reconnecting_live_stream
+            and self.gemini_live_engine.is_active()
+        ):
+            now = time.monotonic()
+            session_age = now - self._live_session_start_time
+            silence_dur = (now - self._live_silence_start_time) if self._live_silence_start_time > 0.0 else 0.0
+
+            if (session_age >= 120.0 and silence_dur >= 1.0) or session_age >= 180.0:
+                logging.info(f"Proactive Gemini Live rollover triggered (age={session_age:.1f}s, silence={silence_dur:.1f}s).")
+                self._rollover_live_session()
+                return True
+
+            speech_recent = (now - self._last_speech_active_time) <= 3.0
+            last_text_ts = self.gemini_live_engine.last_text_received_time or now
+            stall_sec = now - last_text_ts
+            if speech_recent and stall_sec >= 10.0:
+                logging.warning(f"Live stream speech-stall detected ({stall_sec:.1f}s with speech and no text). Recovering...")
+                self._recover_stalled_live_stream("speech_stall_timeout")
+
+        return True
+
+    def _rollover_live_session(self) -> None:
+        """Cleanly finalize current Live session on a natural pause and open a fresh session."""
+        if self.state != "RECORDING" or self._reconnecting_live_stream:
+            return
+
+        self._reconnecting_live_stream = True
+        self._last_live_recovery_time = time.monotonic()
+
+        def _worker() -> None:
+            try:
+                seg_text = self.gemini_live_engine.stop_session(timeout=3.5)
+                if seg_text:
+                    self._live_committed_segments.append(seg_text)
+                    self.confirmed_text = self._combine_live_segments()
+
+                if self.state != "RECORDING":
+                    return
+
+                snapshot_len = len(self.audio.audio_buffer)
+                if snapshot_len % 2 != 0:
+                    snapshot_len -= 1
+                self._live_session_audio_start_idx = snapshot_len
+                self._live_session_start_time = time.monotonic()
+                self._live_silence_start_time = 0.0
+
+                api_key = self.config.get("api_key", "").strip()
+                self.gemini_live_engine.start_session(
+                    api_key=api_key,
+                    config=self.config,
+                    on_interim_text=lambda interim: GLib.idle_add(self._on_live_interim_text, interim),
+                    on_final_text=lambda final_text: GLib.idle_add(self._on_live_final_text, final_text),
+                    on_error=lambda err: GLib.idle_add(self._on_live_stt_error, err),
+                    on_stream_stalled=lambda r: GLib.idle_add(self._recover_stalled_live_stream, r)
+                )
+
+                tail_len = len(self.audio.audio_buffer)
+                if tail_len > snapshot_len and self.gemini_live_engine.is_active():
+                    tail_bytes = bytes(self.audio.audio_buffer[snapshot_len:tail_len])
+                    if tail_bytes:
+                        self.gemini_live_engine.send_audio_chunk(tail_bytes)
+            except Exception as e:
+                logging.error(f"Error during proactive Live rollover: {e}", exc_info=True)
+            finally:
+                self._reconnecting_live_stream = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _recover_stalled_live_stream(self, reason: str) -> None:
+        """Reconnect Gemini Live in a fresh session and replay current unfinalized segment at normal pace."""
+        if self.state != "RECORDING" or self._reconnecting_live_stream:
+            return
+        if time.monotonic() - self._last_live_recovery_time < 15.0:
+            return
+
+        self._reconnecting_live_stream = True
+        self._last_live_recovery_time = time.monotonic()
+        logging.warning(f"Recovering stalled Gemini Live stream (reason={reason})...")
+        self.show_notification("OpenDictate", self.i18n.t("toast_live_reconnecting"), timeout=3000)
+
+        def _worker() -> None:
+            try:
+                self.gemini_live_engine.stop_session(timeout=0.5)
+                if self.state != "RECORDING":
+                    return
+
+                start_idx = self._live_session_audio_start_idx
+                snapshot_len = len(self.audio.audio_buffer)
+                if snapshot_len % 2 != 0:
+                    snapshot_len -= 1
+                snapshot = bytes(self.audio.audio_buffer[start_idx:snapshot_len])
+                api_key = self.config.get("api_key", "").strip()
+                self._live_session_start_time = time.monotonic()
+                self._live_silence_start_time = 0.0
+
+                self.gemini_live_engine.start_session(
+                    api_key=api_key,
+                    config=self.config,
+                    on_interim_text=lambda interim: GLib.idle_add(self._on_live_interim_text, interim),
+                    on_final_text=lambda final_text: GLib.idle_add(self._on_live_final_text, final_text),
+                    on_error=lambda err: GLib.idle_add(self._on_live_stt_error, err),
+                    on_stream_stalled=lambda r: GLib.idle_add(self._recover_stalled_live_stream, r),
+                    initial_pcm_bytes=snapshot
+                )
+
+                tail_len = len(self.audio.audio_buffer)
+                if tail_len > snapshot_len and self.gemini_live_engine.is_active():
+                    tail_bytes = bytes(self.audio.audio_buffer[snapshot_len:tail_len])
+                    if tail_bytes:
+                        self.gemini_live_engine.send_audio_chunk(tail_bytes)
+            except Exception as e:
+                logging.error(f"Error recovering Gemini Live stream: {e}", exc_info=True)
+            finally:
+                self._reconnecting_live_stream = False
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _audio_stream_loop(self) -> None:
         """Lightweight non-blocking audio streaming worker thread reading PCM buffers from arecord stdout."""
@@ -880,7 +1090,12 @@ class DictationDaemon:
             if new_buf_len > last_buf_len:
                 new_chunk = bytes(self.audio.audio_buffer[last_buf_len:new_buf_len])
                 self.saturation_detector.process_pcm_chunk(new_chunk)
-                if self.gemini_live_engine.is_active():
+                if self.audio.audio_level >= float(self.config.get("chunk_vad_energy_threshold", 0.030)):
+                    self._last_speech_active_time = time.monotonic()
+                    self._live_silence_start_time = 0.0
+                elif self._live_silence_start_time == 0.0:
+                    self._live_silence_start_time = time.monotonic()
+                if not self._reconnecting_live_stream and self.gemini_live_engine.is_active():
                     self.gemini_live_engine.send_audio_chunk(new_chunk)
 
     def _transcribe_and_accumulate_chunk(self, chunk_start: float, chunk_end: float, bytes_per_sec: int = 32000) -> None:
@@ -908,7 +1123,10 @@ class DictationDaemon:
                         if self.confirmed_text and not self.confirmed_text.endswith(" ") and not chunk_text.startswith(" "):
                             self.confirmed_text += " "
                         self.confirmed_text += chunk_text
-                        GLib.idle_add(self.bubble.set_live_text, self.confirmed_text)
+                        if not bool(self.dbus_session_options.get("hide_bubble", False)):
+                            GLib.idle_add(self.bubble.set_live_text, self.confirmed_text)
+                        if self.active_dbus_session_id:
+                            GLib.idle_add(self.dbus_service.emit_interim_text, self.active_dbus_session_id, self.confirmed_text)
 
                     logging.info(
                         f"VAD chunk transcribed in {t_transcribe:.2f}s | "
@@ -1044,41 +1262,18 @@ class DictationDaemon:
         threading.Thread(target=self._final_transcribe_loop, daemon=True).start()
 
     def _transcribe_audio_cloud_sync(self, audio_bytes: bytes) -> str:
-        """Transcribe raw PCM 16kHz audio bytes using Gemini API (REST) for fast cloud fallback."""
+        """Transcribe raw PCM 16kHz audio bytes via Gemini Live WebSocket at normal pace."""
         api_key = self.config.get("api_key", "").strip()
         if not api_key or not audio_bytes:
             return ""
 
-        import io
-        import wave
-        from google import genai
-        from google.genai import types
-
-        wav_io = io.BytesIO()
-        with wave.open(wav_io, "wb") as wf:
-            wf.setnchannels(1)
-            wf.setsampwidth(2)
-            wf.setframerate(16000)
-            wf.writeframes(audio_bytes)
-        wav_data = wav_io.getvalue()
-
-        model_name = self.config.get("gemini_live_model", "gemini-2.5-flash")
-        if "live" in model_name:
-            model_name = "gemini-2.5-flash"
-
-        client = genai.Client(api_key=api_key, http_options={'timeout': 10000})
-        prompt = (
-            "Transcribe the following speech audio accurately and verbatim in its spoken language. "
-            "Return ONLY the transcribed speech text without comments, markdown, or greetings."
+        return GeminiLiveEngine.transcribe_audio_sync(
+            api_key=api_key,
+            config=self.config,
+            pcm_bytes=audio_bytes,
+            on_interim_text=lambda interim: GLib.idle_add(self._on_live_interim_text, interim),
+            on_final_text=lambda final_text: GLib.idle_add(self._on_live_final_text, final_text)
         )
-        response = client.models.generate_content(
-            model=model_name,
-            contents=[
-                types.Part.from_bytes(data=wav_data, mime_type="audio/wav"),
-                prompt
-            ]
-        )
-        return (response.text or "").strip()
 
     def _final_transcribe_loop(self) -> None:
         """Execute final transcription pass with Speculative Dual Execution & Error Diagnostics."""
@@ -1096,105 +1291,42 @@ class DictationDaemon:
                     if self.gemini_live_engine.is_active():
                         live_text = self.gemini_live_engine.stop_session(timeout=3.0)
 
-                    if live_text and not self.gemini_live_engine.last_error:
-                        self.confirmed_text = live_text
+                    if not self.gemini_live_engine.last_error and (live_text or self._live_committed_segments):
+                        self.confirmed_text = self._combine_live_segments(live_text)
                     else:
-                        chunk_bytes = bytes(self.audio.audio_buffer)
+                        start_idx = self._live_session_audio_start_idx
+                        chunk_bytes = bytes(self.audio.audio_buffer[start_idx:])
                         if len(chunk_bytes) % 2 != 0:
                             chunk_bytes = chunk_bytes[:-1]
 
                         if len(chunk_bytes) >= 9600:
                             err_type = classify_gemini_error(self.gemini_live_engine.last_error)
-                            logging.warning(f"Gemini Live session failed/empty (error_type={err_type}). Initiating dual fallback/retry...")
+                            logging.warning(f"Gemini Live session failed/empty (error_type={err_type}). Attempting Live replay retry...")
 
-                            if err_type in ["QUOTA_EXCEEDED", "INVALID_API_KEY"]:
-                                if err_type == "QUOTA_EXCEEDED":
-                                    self.show_notification("OpenDictate", self.i18n.t("toast_error_quota_exceeded"), timeout=5000)
-                                else:
-                                    self.show_notification("OpenDictate", self.i18n.t("toast_error_invalid_key"), timeout=5000)
+                            cloud_text = ""
+                            cloud_err = self.gemini_live_engine.last_error
+                            if err_type != "INVALID_API_KEY":
+                                try:
+                                    cloud_text = self._transcribe_audio_cloud_sync(chunk_bytes)
+                                except Exception as e:
+                                    cloud_err = e
+                                    logging.warning(f"Initial Live replay retry failed: {e}")
 
-                                self.config["stt_backend"] = "local_whisper"
-                                self.config_manager.save_config(self.config)
-                                self.export_state(force=True)
+                            if self.state == "IDLE":
+                                logging.info("Transcription canceled during Live replay retry; aborting error transition.")
+                                return
 
-                                if self.engine.model is None:
-                                    self.engine.load_model(self.config.get("whisper_model_size", "medium"), self.config)
-                                audio_int16 = np.frombuffer(chunk_bytes, dtype=np.int16)
-                                audio_float32 = audio_int16.astype(np.float32) / 32768.0
-                                segments, _ = self.engine.transcribe_chunk(audio_float32, self.config)
-                                self.confirmed_text = "".join(seg.text for seg in segments).strip()
+                            if cloud_text:
+                                self.confirmed_text = self._combine_live_segments(cloud_text)
+                                self.show_notification("OpenDictate", self.i18n.t("toast_gemini_recovered_cloud"), timeout=2500)
                             else:
-                                self.show_notification("OpenDictate", self.i18n.t("toast_gemini_retrying_dual"), timeout=2500)
-                                cloud_res = [None]
-                                local_res = [None]
-                                cloud_err = [None]
-                                stop_event = threading.Event()
-
-                                def _cloud_task():
-                                    try:
-                                        res = self._transcribe_audio_cloud_sync(chunk_bytes)
-                                        if res and not stop_event.is_set():
-                                            cloud_res[0] = res
-                                    except Exception as e:
-                                        cloud_err[0] = e
-
-                                def _local_task():
-                                    try:
-                                        if self.engine.model is None:
-                                            self.engine.load_model(self.config.get("whisper_model_size", "medium"), self.config)
-                                        if stop_event.is_set():
-                                            return
-                                        audio_int16 = np.frombuffer(chunk_bytes, dtype=np.int16)
-                                        audio_float32 = audio_int16.astype(np.float32) / 32768.0
-                                        segments, _ = self.engine.transcribe_chunk(audio_float32, self.config)
-                                        res = "".join(seg.text for seg in segments).strip()
-                                        if not stop_event.is_set():
-                                            local_res[0] = res
-                                    except Exception as e:
-                                        logging.error(f"Local fallback task error: {e}", exc_info=True)
-
-                                th_cloud = threading.Thread(target=_cloud_task, daemon=True)
-                                th_local = threading.Thread(target=_local_task, daemon=True)
-                                th_cloud.start()
-                                th_local.start()
-
-                                while th_cloud.is_alive() or th_local.is_alive():
-                                    if cloud_res[0]:
-                                        stop_event.set()
-                                        break
-                                    if not th_local.is_alive() and (local_res[0] is not None or not th_cloud.is_alive()):
-                                        stop_event.set()
-                                        break
-                                    time.sleep(0.05)
-
-                                if cloud_res[0]:
-                                    logging.info("Speculative Dual Race: Gemini Cloud won.")
-                                    self.confirmed_text = cloud_res[0]
-                                    self.engine.unload_model()
-                                    self.show_notification("OpenDictate", self.i18n.t("toast_gemini_recovered_cloud"), timeout=2500)
-                                elif local_res[0]:
-                                    logging.info("Speculative Dual Race: Local Whisper finished (Cloud failed or slow).")
-                                    self.confirmed_text = local_res[0]
-                                    final_err_type = classify_gemini_error(cloud_err[0] or self.gemini_live_engine.last_error)
-
-                                    # Permanent downgrade only for hard, unrecoverable errors.
-                                    # Transient errors (network/service) keep stt_backend as "gemini_live"
-                                    # so the next session automatically retries Gemini Live.
-                                    if final_err_type in ["QUOTA_EXCEEDED", "INVALID_API_KEY"]:
-                                        self.config["stt_backend"] = "local_whisper"
-                                        self.config_manager.save_config(self.config)
-                                        self.export_state(force=True)
-                                    else:
-                                        logging.info(f"Transient error ({final_err_type}): session fell back to local, stt_backend config unchanged.")
-
-                                    if final_err_type == "SERVICE_UNAVAILABLE":
-                                        self.show_notification("OpenDictate", self.i18n.t("toast_fallback_service_unavailable"), timeout=4500)
-                                    elif final_err_type == "QUOTA_EXCEEDED":
-                                        self.show_notification("OpenDictate", self.i18n.t("toast_error_quota_exceeded"), timeout=4500)
-                                    elif final_err_type == "INVALID_API_KEY":
-                                        self.show_notification("OpenDictate", self.i18n.t("toast_error_invalid_key"), timeout=4500)
-                                    else:
-                                        self.show_notification("OpenDictate", self.i18n.t("toast_fallback_network_error"), timeout=4500)
+                                final_err_type = classify_gemini_error(cloud_err)
+                                self.pending_cloud_audio_bytes = chunk_bytes
+                                self.retry_attempt = 0
+                                GLib.idle_add(self._enter_connection_error_state, final_err_type)
+                                return
+                        elif self._live_committed_segments:
+                            self.confirmed_text = self._combine_live_segments()
 
                 elif not self.config.get("realtime_mode", True):
                     logging.info("Executing full audio batch transcription...")
@@ -1254,6 +1386,144 @@ class DictationDaemon:
         except Exception as e:
             logging.error(f"Error during final transcription: {e}", exc_info=True)
             GLib.idle_add(self.reset_state)
+
+    def _stop_retry_timer(self) -> None:
+        """Cancel active connection retry countdown timer if running."""
+        if getattr(self, "retry_timer_id", None):
+            try:
+                GLib.source_remove(self.retry_timer_id)
+            except Exception:
+                pass
+            self.retry_timer_id = None
+
+    def _enter_connection_error_state(self, err_type: str) -> bool:
+        """Enter CONNECTION_ERROR state with exponential backoff auto-retry and manual controls."""
+        self._stop_retry_timer()
+        if not self.pending_cloud_audio_bytes:
+            self.reset_state()
+            return False
+
+        self.state = "CONNECTION_ERROR"
+        self.connection_error_type = err_type or "NETWORK_ERROR"
+
+        base_sec = max(1, int(self.config.get("gemini_retry_interval_seconds", 5)))
+        max_sec = max(base_sec, int(self.config.get("gemini_retry_max_interval_seconds", 60)))
+        delay = min(max_sec, base_sec * (2 ** self.retry_attempt))
+        self.retry_countdown = delay
+
+        status_msg = self.i18n.t("connection_retrying_in", seconds=self.retry_countdown)
+        detail_msg = f"{self.i18n.t('connection_lost_title')}\n{status_msg}"
+
+        if not self.config.get("hide_bubble", False):
+            self.bubble.show_connection_error_state(status_text=status_msg, detail_text=detail_msg)
+        self.tray.set_daemon_state("CONNECTION_ERROR")
+        self.update_status(self.i18n.t("status_connection_error", seconds=self.retry_countdown))
+        self.export_state(force=True)
+
+        if self.retry_attempt == 0:
+            self.show_notification(
+                "OpenDictate",
+                self.i18n.t("toast_connection_lost_retrying", seconds=self.retry_countdown),
+                timeout=4500
+            )
+
+        self.retry_timer_id = GLib.timeout_add_seconds(1, self._connection_retry_tick)
+        return False
+
+    def _connection_retry_tick(self) -> bool:
+        """Decrement retry countdown every second and trigger cloud retry at zero."""
+        if self.state != "CONNECTION_ERROR" or not self.pending_cloud_audio_bytes:
+            self.retry_timer_id = None
+            return False
+
+        self.retry_countdown -= 1
+        if self.retry_countdown <= 0:
+            self.retry_timer_id = None
+            self.action_retry_cloud()
+            return False
+
+        status_msg = self.i18n.t("connection_retrying_in", seconds=self.retry_countdown)
+        if not self.config.get("hide_bubble", False):
+            self.bubble.update_connection_error_countdown(status_msg)
+        self.export_state(force=True)
+        return True
+
+    def action_retry_cloud(self) -> None:
+        """Retry sending the preserved full audio buffer to Gemini Cloud API."""
+        if self.state != "CONNECTION_ERROR" or not self.pending_cloud_audio_bytes:
+            return
+
+        self._stop_retry_timer()
+        self.retry_attempt += 1
+        self.state = "TRANSCRIBING"
+        retrying_label = self.i18n.t("connection_retrying_now")
+        if not self.config.get("hide_bubble", False):
+            self.bubble.show_processing_state(retrying_label)
+        self.tray.set_daemon_state("TRANSCRIBING")
+        self.update_status(retrying_label)
+        self.export_state(force=True)
+
+        audio_bytes = self.pending_cloud_audio_bytes
+
+        def _worker() -> None:
+            try:
+                text = self._transcribe_audio_cloud_sync(audio_bytes)
+                if self.state == "IDLE":
+                    return
+                if text or self._live_committed_segments:
+                    self.pending_cloud_audio_bytes = None
+                    self.retry_attempt = 0
+                    combined = self._combine_live_segments(text)
+                    self.confirmed_text = combined
+                    self.show_notification("OpenDictate", self.i18n.t("toast_gemini_recovered_cloud"), timeout=2500)
+                    GLib.idle_add(self._process_transcribed_text, combined)
+                else:
+                    GLib.idle_add(self._enter_connection_error_state, "UNKNOWN")
+            except Exception as e:
+                logging.warning(f"Cloud retry attempt #{self.retry_attempt} failed: {e}")
+                if self.state != "IDLE":
+                    err_type = classify_gemini_error(e)
+                    GLib.idle_add(self._enter_connection_error_state, err_type)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def action_use_local(self) -> None:
+        """Manually switch to local Faster-Whisper for the pending audio buffer."""
+        if self.state != "CONNECTION_ERROR" or not self.pending_cloud_audio_bytes:
+            return
+
+        self._stop_retry_timer()
+        self.state = "TRANSCRIBING"
+        if not self.config.get("hide_bubble", False):
+            self.bubble.show_processing_state(self.i18n.t("transcribing"))
+        self.tray.set_daemon_state("TRANSCRIBING")
+        self.update_status(self.i18n.t("transcribing"))
+        self.export_state(force=True)
+
+        audio_bytes = self.pending_cloud_audio_bytes
+
+        def _local_worker() -> None:
+            try:
+                with self.transcribe_lock:
+                    if self.engine.model is None:
+                        self.engine.load_model(self.config.get("whisper_model_size", "medium"), self.config)
+                    audio_int16 = np.frombuffer(audio_bytes, dtype=np.int16)
+                    audio_float32 = audio_int16.astype(np.float32) / 32768.0
+                    segments, _ = self.engine.transcribe_chunk(audio_float32, self.config)
+                    text = "".join(seg.text for seg in segments).strip()
+
+                if self.state == "IDLE":
+                    return
+                self.pending_cloud_audio_bytes = None
+                self.retry_attempt = 0
+                combined = self._combine_live_segments(text)
+                self.confirmed_text = combined
+                GLib.idle_add(self._process_transcribed_text, combined)
+            except Exception as e:
+                logging.error(f"Manual local transcription error: {e}", exc_info=True)
+                GLib.idle_add(self.reset_state)
+
+        threading.Thread(target=_local_worker, daemon=True).start()
 
     def _strip_trailing_command_phrases(self, text: str) -> str:
         """Sanitize transcription tail by removing matching command trigger phrases."""
@@ -1354,9 +1624,17 @@ class DictationDaemon:
             text: Raw speech text to process.
         """
         custom_prompt = self.dbus_session_options.get("ai_prompt") if self.active_dbus_session_id else None
+
+        def _on_llm_chunk(chunk: str) -> None:
+            if self.state != "IDLE":
+                if not bool(self.dbus_session_options.get("hide_bubble", False)):
+                    self.bubble.set_live_text(chunk)
+                if self.active_dbus_session_id:
+                    self.dbus_service.emit_interim_text(self.active_dbus_session_id, chunk)
+
         cleaned = self.llm.clean_text(
             text, self.config, self.current_app_class,
-            on_chunk=lambda chunk: GLib.idle_add(self.bubble.set_live_text, chunk) if self.state != "IDLE" else None,
+            on_chunk=lambda chunk: GLib.idle_add(_on_llm_chunk, chunk) if self.state != "IDLE" else None,
             custom_prompt=custom_prompt
         )
         if self.state != "IDLE":
@@ -1394,14 +1672,199 @@ class DictationDaemon:
             return
 
         self.current_text = text
-        GLib.timeout_add(600, self.execute_paste, text, self.config.get("auto_send", False))
+        is_explicit_send = (getattr(self, "next_action", None) == "SEND")
+        force_enter = getattr(self, "_force_enter_on_next_paste", False)
+        self._force_enter_on_next_paste = False
+        self.next_action = None
 
-    def execute_paste(self, text: str, auto_send: bool) -> bool:
+        send_mode = self._get_send_mode() if hasattr(self, "_get_send_mode") else (
+            self.config.get("send_mode") if self.config.get("send_mode") in ("paste", "enter", "auto")
+            else ("auto" if self.config.get("auto_send", False) else "paste")
+        )
+        auto_send = bool(force_enter) or send_mode in ("enter", "auto")
+
+        if is_explicit_send or force_enter:
+            self.execute_paste(text, auto_send, immediate=True)
+        else:
+            GLib.timeout_add(600, self.execute_paste, text, auto_send)
+
+    def _get_send_mode(self) -> str:
+        """Return validated send_mode ('paste', 'enter', or 'auto') synchronized with auto_send."""
+        mode = self.config.get("send_mode")
+        if mode in ("paste", "enter", "auto"):
+            return mode
+        return "auto" if self.config.get("auto_send", False) else "paste"
+
+    def _apply_send_mode(self, mode: str) -> bool:
+        """Set send_mode ('paste', 'enter', 'auto') and synchronize auto_send."""
+        normalized = (mode or "").strip().lower()
+        if normalized not in ("paste", "enter", "auto"):
+            logging.warning(f"Invalid send_mode '{mode}'; expected 'paste', 'enter', or 'auto'")
+            return False
+        new_auto_send = normalized in ("auto", "enter")
+        self.config["send_mode"] = normalized
+        self.config["auto_send"] = new_auto_send
+        self.config_manager.save_config(self.config)
+        if hasattr(self, "tray") and self.tray:
+            self.tray.update_toggles(new_auto_send, self.config.get("ai_enabled", False))
+        self.export_state(force=True)
+        return True
+
+    def _inject_text_and_enter(
+        self,
+        text: str,
+        should_paste: bool,
+        should_enter: bool,
+        app_class: str,
+        window_title: str,
+        window_address: Optional[str],
+    ) -> None:
+        """Inject clipboard paste and/or Return key into the target Wayland window."""
+        wl_copy_path = shutil.which("wl-copy")
+        wtype_path = shutil.which("wtype")
+        ydotool_path = shutil.which("ydotool")
+
+        is_terminal = is_terminal_window(app_class, window_title, window_address)
+        logging.info(
+            f"Executing injection: target_class='{app_class}', is_terminal={is_terminal}, "
+            f"should_paste={should_paste}, should_enter={should_enter}"
+        )
+
+        if should_paste:
+            if wl_copy_path:
+                subprocess.run([wl_copy_path], input=text, text=True)
+                time.sleep(0.05)
+                if wtype_path:
+                    if is_terminal:
+                        logging.info("Sending terminal paste shortcut (Ctrl+Shift+V) via wtype")
+                        subprocess.run([
+                            wtype_path,
+                            "-M", "ctrl", "-s", "20",
+                            "-M", "shift", "-s", "20",
+                            "-k", "v", "-s", "20",
+                            "-m", "shift", "-s", "20",
+                            "-m", "ctrl"
+                        ])
+                    else:
+                        logging.info("Sending standard paste shortcut (Ctrl+V) via wtype")
+                        subprocess.run([
+                            wtype_path,
+                            "-M", "ctrl", "-s", "20",
+                            "-k", "v", "-s", "20",
+                            "-m", "ctrl"
+                        ])
+                    if should_enter:
+                        time.sleep(0.12)
+                        logging.info("Auto-send: emitting Return key via wtype")
+                        subprocess.run([wtype_path, "-k", "Return"])
+                elif ydotool_path:
+                    if is_terminal:
+                        logging.info("Sending terminal paste shortcut (Ctrl+Shift+V) via ydotool")
+                        subprocess.run([ydotool_path, "key", "29:1", "42:1", "47:1", "47:0", "42:0", "29:0"])
+                    else:
+                        subprocess.run([ydotool_path, "key", "29:1", "47:1", "47:0", "29:0"])
+                    if should_enter:
+                        time.sleep(0.05)
+                        subprocess.run([ydotool_path, "key", "28:1", "28:0"])
+            elif wtype_path:
+                subprocess.run([wtype_path, text])
+                if should_enter:
+                    time.sleep(0.12)
+                    subprocess.run([wtype_path, "-k", "Return"])
+            elif ydotool_path:
+                subprocess.run([ydotool_path, "type", text])
+                if should_enter:
+                    time.sleep(0.05)
+                    subprocess.run([ydotool_path, "key", "28:1", "28:0"])
+        elif should_enter:
+            if wtype_path:
+                logging.info("Direct Enter: emitting Return key via wtype")
+                subprocess.run([wtype_path, "-k", "Return"])
+            elif ydotool_path:
+                logging.info("Direct Enter: emitting Return key via ydotool")
+                subprocess.run([ydotool_path, "key", "28:1", "28:0"])
+
+    def send_message(self, text: str, mode: str = "") -> bool:
+        """Directly inject text and/or Return key into the currently active window.
+
+        Args:
+            text: Text to paste (may be empty when mode is 'enter').
+            mode: 'paste', 'enter', 'auto', or '' to use configured send_mode.
+
+        Returns:
+            True if the request is valid and scheduled, False otherwise.
+        """
+        effective_mode = (mode or "").strip().lower() or self._get_send_mode()
+        if effective_mode not in ("paste", "enter", "auto"):
+            logging.warning(f"SendMessage rejected invalid mode '{mode}'")
+            return False
+
+        current_state = getattr(self, "state", "IDLE")
+        if current_state in ("RECORDING", "PAUSED"):
+            if not text and effective_mode in ("enter", "auto"):
+                logging.info(
+                    f"SendMessage (empty + {effective_mode}) during capture: cutting audio and triggering immediate action_send with forced Enter"
+                )
+                self._force_enter_on_next_paste = True
+                self.action_send()
+                return True
+            if text:
+                logging.info("SendMessage (text) during capture: stopping audio immediately and clearing capture state")
+                if hasattr(self, "gemini_live_engine") and self.gemini_live_engine and self.gemini_live_engine.is_active():
+                    threading.Thread(target=self.gemini_live_engine.stop_session, kwargs={"timeout": 0.5}, daemon=True).start()
+                if hasattr(self, "audio") and self.audio:
+                    self.audio.stop_recording()
+                self.next_action = None
+                self._force_enter_on_next_paste = False
+                if getattr(self, "active_dbus_session_id", None):
+                    sid = self.active_dbus_session_id
+                    if hasattr(self, "dbus_service") and self.dbus_service:
+                        self.dbus_service.emit_interim_text(sid, "")
+                        self.dbus_service.emit_session_cancelled(sid)
+                    self.active_dbus_session_id = None
+                    self.dbus_session_options = {}
+                if hasattr(self, "bubble") and self.bubble:
+                    self.bubble.hide()
+                self.state = "IDLE"
+                if hasattr(self, "tray") and self.tray:
+                    self.tray.set_daemon_state("IDLE")
+                if hasattr(self, "media") and self.media:
+                    self.media.resume_media()
+                self.export_state(force=True)
+
+        should_paste = bool(text)
+        should_enter = effective_mode in ("enter", "auto")
+        if not should_paste and not should_enter:
+            return True
+
+        self.send_status = "pasting"
+        self.export_state()
+
+        def _worker() -> None:
+            try:
+                app_class, win_title, win_addr = get_active_window_info()
+                self._inject_text_and_enter(
+                    text, should_paste, should_enter, app_class, win_title, win_addr
+                )
+            except Exception as e:
+                logging.error(f"Error during SendMessage injection: {e}", exc_info=True)
+            finally:
+                def _finish() -> bool:
+                    self.send_status = "idle"
+                    self.export_state(force=True)
+                    return False
+                GLib.idle_add(_finish)
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return True
+
+    def execute_paste(self, text: str, auto_send: bool, immediate: bool = False) -> bool:
         """Inject dictated text into active window using wl-copy and ydotool.
 
         Args:
             text: Text to paste.
             auto_send: Whether to emit Enter key event after paste.
+            immediate: If True, execute immediately in a background thread without artificial timeout.
 
         Returns:
             Always returns False for GLib timeout removal.
@@ -1427,66 +1890,28 @@ class DictationDaemon:
                         restore_herder_tab_focus(tab_id, ws_id)
                         time.sleep(0.15)
 
-                wl_copy_path = shutil.which("wl-copy")
-                wtype_path = shutil.which("wtype")
-                ydotool_path = shutil.which("ydotool")
-
-                is_terminal = is_terminal_window(
+                self._inject_text_and_enter(
+                    full_text,
+                    True,
+                    bool(auto_send),
                     self.current_app_class,
                     getattr(self, "current_window_title", ""),
-                    getattr(self, "current_window_address", None)
+                    getattr(self, "current_window_address", None),
                 )
-                logging.info(f"Executing paste: target_class='{self.current_app_class}', is_terminal={is_terminal}, auto_send={auto_send}")
-
-                if wl_copy_path:
-                    subprocess.run([wl_copy_path], input=full_text, text=True)
-                    time.sleep(0.05)
-                    if wtype_path:
-                        if is_terminal:
-                            logging.info("Sending terminal paste shortcut (Ctrl+Shift+V) via wtype")
-                            subprocess.run([
-                                wtype_path,
-                                "-M", "ctrl", "-s", "20",
-                                "-M", "shift", "-s", "20",
-                                "-k", "v", "-s", "20",
-                                "-m", "shift", "-s", "20",
-                                "-m", "ctrl"
-                            ])
-                        else:
-                            logging.info("Sending standard paste shortcut (Ctrl+V) via wtype")
-                            subprocess.run([
-                                wtype_path,
-                                "-M", "ctrl", "-s", "20",
-                                "-k", "v", "-s", "20",
-                                "-m", "ctrl"
-                            ])
-                        if auto_send:
-                            time.sleep(0.12)
-                            logging.info("Auto-send: emitting Return key via wtype")
-                            subprocess.run([wtype_path, "-k", "Return"])
-                    elif ydotool_path:
-                        subprocess.run([ydotool_path, "key", "29:1", "47:1", "47:0", "29:0"])
-                        if auto_send:
-                            time.sleep(0.05)
-                            subprocess.run([ydotool_path, "key", "28:1", "28:0"])
-                elif wtype_path:
-                    subprocess.run([wtype_path, full_text])
-                    if auto_send:
-                        time.sleep(0.12)
-                        subprocess.run([wtype_path, "-k", "Return"])
-                elif ydotool_path:
-                    subprocess.run([ydotool_path, "type", full_text])
-                    if auto_send:
-                        time.sleep(0.05)
-                        subprocess.run([ydotool_path, "key", "28:1", "28:0"])
             except Exception as e:
                 logging.error(f"Error during automatic paste: {e}", exc_info=True)
             finally:
                 self.send_status = "idle"
-                self.reset_state()
+                if immediate:
+                    GLib.idle_add(self.reset_state)
+                else:
+                    self.reset_state()
             return False
 
-        GLib.timeout_add(100, _do_paste)
+        if immediate:
+            threading.Thread(target=_do_paste, daemon=True).start()
+        else:
+            GLib.timeout_add(100, _do_paste)
         return False
 
     def execute_copy(self) -> bool:
@@ -1508,6 +1933,18 @@ class DictationDaemon:
             Always returns False for GLib idle handler removal.
         """
         logging.info("Resetting state to IDLE")
+        self._stop_retry_timer()
+        if getattr(self, "_live_watchdog_timer_id", None):
+            try:
+                GLib.source_remove(self._live_watchdog_timer_id)
+            except Exception:
+                pass
+            self._live_watchdog_timer_id = None
+        self._reconnecting_live_stream = False
+        self.pending_cloud_audio_bytes = None
+        self.retry_attempt = 0
+        self.retry_countdown = 0
+        self.connection_error_type = ""
         self.media.resume_media()
         if self.bubble.window.get_realized():
             pos = self.bubble.window.get_position()
@@ -1519,6 +1956,7 @@ class DictationDaemon:
             self.config_manager.save_config(self.config)
 
         if getattr(self, "active_dbus_session_id", None):
+            self.dbus_service.emit_interim_text(self.active_dbus_session_id, "")
             self.dbus_service.emit_session_cancelled(self.active_dbus_session_id)
             self.active_dbus_session_id = None
             self.dbus_session_options = {}
@@ -1536,6 +1974,18 @@ class DictationDaemon:
     def reset_state_keep_reservation(self) -> bool:
         """Reset state to IDLE while keeping external app reservation ARMED."""
         logging.info("Resetting state to IDLE (keeping external app reservation ARMED)")
+        self._stop_retry_timer()
+        if getattr(self, "_live_watchdog_timer_id", None):
+            try:
+                GLib.source_remove(self._live_watchdog_timer_id)
+            except Exception:
+                pass
+            self._live_watchdog_timer_id = None
+        self._reconnecting_live_stream = False
+        self.pending_cloud_audio_bytes = None
+        self.retry_attempt = 0
+        self.retry_countdown = 0
+        self.connection_error_type = ""
         self.media.resume_media()
         self.bubble.hide()
         self.state = "IDLE"
@@ -1618,8 +2068,8 @@ class DictationDaemon:
         if self.gemini_live_engine.is_active():
             threading.Thread(target=self.gemini_live_engine.stop_session, kwargs={"timeout": 0.5}, daemon=True).start()
 
-        # Case 1: Cancel while actively recording / transcribing / cleaning
-        if self.state in ["RECORDING", "PAUSED", "TRANSCRIBING", "CLEANING"]:
+        # Case 1: Cancel while actively recording / transcribing / cleaning / connection error
+        if self.state in ["RECORDING", "PAUSED", "TRANSCRIBING", "CLEANING", "CONNECTION_ERROR"]:
             self.audio.stop_recording()
             # If recording for a reserved session, keep reservation ARMED for retry!
             if self.reserved_dbus_session:
@@ -1629,6 +2079,13 @@ class DictationDaemon:
                 self.active_dbus_session_id = None
                 self.reset_state_keep_reservation()
                 return
+            elif self.active_dbus_session_id:
+                sid = self.active_dbus_session_id
+                logging.info(f"Discarding audio for direct D-Bus session '{sid}'.")
+                self.dbus_service.emit_interim_text(sid, "")
+                self.dbus_service.emit_session_cancelled(sid)
+                self.active_dbus_session_id = None
+                self.dbus_session_options = {}
 
             self.reset_state()
             return
@@ -1677,9 +2134,10 @@ class DictationDaemon:
         """Toggle automatic Enter key emission flag upon paste."""
         new_state = not self.config.get("auto_send", False)
         self.config["auto_send"] = new_state
+        self.config["send_mode"] = "auto" if new_state else "paste"
         self.config_manager.save_config(self.config)
-        if hasattr(self.tray, 'auto_send_check') and self.tray.auto_send_check:
-            self.tray.auto_send_check.set_active(new_state)
+        if hasattr(self, "tray") and self.tray:
+            self.tray.update_toggles(new_state, self.config.get("ai_enabled", False))
         self.export_state(force=True)
         self.show_notification("OpenDictate", self.i18n.t("autosend_enabled") if new_state else self.i18n.t("autosend_disabled"))
 
@@ -1717,6 +2175,11 @@ class DictationDaemon:
             active: Checked boolean state.
         """
         self.config["auto_send"] = active
+        if active:
+            if self.config.get("send_mode") not in ("auto", "enter"):
+                self.config["send_mode"] = "auto"
+        else:
+            self.config["send_mode"] = "paste"
         self.config_manager.save_config(self.config)
         self.export_state()
 

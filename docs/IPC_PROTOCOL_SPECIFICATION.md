@@ -78,12 +78,13 @@ OpenDictate supports two distinct capture workflows depending on client needs:
 * Every session must be uniquely identified by a client-provided `session_id` string (UUID v4 is strongly recommended, e.g. `"f47ac10b-58cc-4372-a567-0e02b2c3d479"`).
 * If a client passes an empty `session_id`, OpenDictate generates a UUID automatically and returns it in the method response.
 
-### 3.2 Multi-Application Eviction Policy (Last-Write-Wins with Signal Notification)
-If Application B calls `ReserveCaptureSession` or `StartCaptureSession` while Application A currently holds an armed reservation or active recording:
-1. OpenDictate detects the session displacement (`session_id_A != session_id_B`).
-2. OpenDictate immediately emits **`SessionCancelled(session_id_A)`** and **`SessionReservationReleased(session_id_A)`**.
-3. Application A receives the cancellation signal and cleans up its UI state.
-4. OpenDictate binds to Application B, adopts Application B's accent color, and emits **`SessionReserved(session_id_B, app_name, accent_color)`**.
+### 3.2 Multi-Application Reservation & Protection Policy
+1. **Absolute Recording Protection:** If OpenDictate is actively capturing or processing audio (`state` in `RECORDING`, `PAUSED`, `TRANSCRIBING`, `CLEANING`), any incoming `ReserveCaptureSession` call is **safely rejected** and returns `""` (empty string). Ongoing user dictations are NEVER interrupted, aborted, or hijacked.
+2. **Idle Reservation Eviction:** If OpenDictate is in `IDLE` state and Application B calls `ReserveCaptureSession` while Application A holds an armed pending reservation:
+   1. OpenDictate detects the session displacement (`session_id_A != session_id_B`).
+   2. OpenDictate immediately emits **`SessionCancelled(session_id_A)`** and **`SessionReservationReleased(session_id_A)`**.
+   3. Application A receives the cancellation signal and cleans up its UI state.
+   4. OpenDictate binds to Application B, adopts Application B's accent color, and emits **`SessionReserved(session_id_B, app_name, accent_color)`**.
 
 ---
 
@@ -110,9 +111,10 @@ Arms OpenDictate to deliver the next user-initiated dictation to the calling app
   * `session_id` (`s`, optional): Client UUID. Generated if omitted.
   * `app_name` (`s`, optional): Human-readable name for UI badges and tooltips (default: `"App Externa"`).
   * `accent_color` (`s`, optional): Hexadecimal color string (`"#RRGGBB"`) applied to the microphone icon and live audio waveform while armed/recording (default: system theme accent).
+  * `hide_bubble` (`b`, optional): If `true`, suppresses OpenDictate's floating GTK OSD window, allowing the client to host the entire streaming UI in-app.
   * `ai_processing` (`b`, optional): Explicitly force (`true`) or disable (`false`) AI grammar/cleaning for this note.
   * `ai_prompt` (`s`, optional): Custom system prompt for LLM post-processing.
-* **Returns:** `session_id` (`s`): The active session UUID.
+* **Returns:** `session_id` (`s`): The active session UUID, or `""` (empty string) if rejected due to active microphone recording/processing.
 
 #### `ReleaseReservedSession(s session_id) -> ()`
 Releases an armed dictation reservation without recording.
@@ -137,6 +139,7 @@ Retrieves real-time JSON daemon telemetry and state.
   ```json
   {
     "state": "IDLE" | "RECORDING" | "PAUSED" | "TRANSCRIBING" | "CLEANING",
+    "is_busy": false,
     "active_dbus_session": "uuid" | null,
     "reserved_session": {
       "session_id": "uuid",

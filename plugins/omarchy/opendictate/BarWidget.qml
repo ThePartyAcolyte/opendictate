@@ -24,14 +24,17 @@ Panel {
   readonly property bool isRecording: daemonState === "RECORDING"
   readonly property bool isPaused: daemonState === "PAUSED"
   readonly property bool isBusy: daemonState === "TRANSCRIBING" || daemonState === "CLEANING" || daemonState === "PROCESSING" || daemonState === "LOADING"
+  readonly property bool isConnectionError: daemonState === "CONNECTION_ERROR"
+  readonly property int retrySeconds: stateData && stateData.retry_in_seconds !== undefined ? Number(stateData.retry_in_seconds) : 0
   readonly property bool isOffline: daemonState === "OFFLINE" || !stateData
-  readonly property bool isExtended: isRecording || isPaused || isBusy
+  readonly property bool isExtended: isRecording || isPaused || isBusy || isConnectionError
   readonly property real audioLevel: stateData && stateData.level !== undefined ? Number(stateData.level) : 0.0
   readonly property string timeStr: stateData && stateData.time_str ? String(stateData.time_str) : "00:00"
   readonly property string sttBackend: cfgValue("stt_backend", "local_whisper")
   readonly property string modelSize: cfgValue("whisper_model_size", "medium")
   readonly property bool aiEnabled: cfgBool("ai_enabled", false)
   readonly property bool autosendEnabled: cfgBool("auto_send", false)
+  readonly property string sendMode: cfgValue("send_mode", autosendEnabled ? "auto" : "paste")
   readonly property bool realtimeEnabled: cfgBool("realtime_mode", true)
   readonly property bool pauseMedia: cfgBool("auto_pause_media", true)
   readonly property string currentLang: cfgValue("ui_language", "es")
@@ -47,7 +50,7 @@ Panel {
   }
 
   readonly property color stateAccentColor: {
-    if (isPaused) return Color.urgent
+    if (isConnectionError || isPaused) return Color.urgent
     if (isReserved) return reservedAccentColor
     return Color.accent
   }
@@ -101,6 +104,36 @@ Panel {
   function toggleConfig(key) {
     var curr = cfgBool(key, false)
     updateConfig(key, !curr)
+  }
+
+  function setSendMode(mode) {
+    var normalized = String(mode || "").trim().toLowerCase()
+    if (normalized !== "paste" && normalized !== "enter" && normalized !== "auto") {
+      return
+    }
+    Quickshell.execDetached(["opendictate", "--set-send-mode", normalized])
+    if (!root.stateData) root.stateData = {}
+    if (!root.stateData.config) root.stateData.config = {}
+    var autoVal = (normalized === "auto" || normalized === "enter")
+    root.stateData.config["send_mode"] = normalized
+    root.stateData["send_mode"] = normalized
+    root.stateData.config["auto_send"] = autoVal
+    root.stateData["auto_send"] = autoVal
+    root.stateData["autosend_enabled"] = autoVal
+  }
+
+  function sendMessage(text, mode) {
+    var args = ["opendictate", "--send-message", String(text || "")]
+    var normalized = (mode !== undefined && mode !== null) ? String(mode).trim().toLowerCase() : ""
+    if (normalized === "paste" || normalized === "enter" || normalized === "auto") {
+      args.push("--send-mode")
+      args.push(normalized)
+    }
+    Quickshell.execDetached(args)
+  }
+
+  function sendEnter() {
+    Quickshell.execDetached(["opendictate", "--send-enter"])
   }
 
   function ensureDaemonRunning() {
@@ -166,13 +199,19 @@ Panel {
 
   IpcHandler {
     target: "opendictate"
-    function open() { root.open() }
-    function close() { root.close() }
-    function show() { root.open() }
-    function hide() { root.close() }
-    function toggle() { root.toggle() }
-    function openSettings() { root.close(); settingsDialog.open = true }
-    function settings() { root.close(); settingsDialog.open = true }
+    function open(): void { root.open() }
+    function close(): void { root.close() }
+    function show(): void { root.open() }
+    function hide(): void { root.close() }
+    function toggle(): void { root.toggle() }
+    function openSettings(): void { root.close(); settingsDialog.open = true }
+    function settings(): void { root.close(); settingsDialog.open = true }
+    function record(): void { root.sendCommand("record") }
+    function send(): void { root.sendCommand("send") }
+    function cancel(): void { root.sendCommand("cancel") }
+    function sendMessage(text: string, mode: string): void { root.sendMessage(text, mode) }
+    function sendEnter(): void { root.sendEnter() }
+    function setSendMode(mode: string): void { root.setSendMode(mode) }
   }
 
   // --- Dynamic Bar Geometry ---
@@ -190,7 +229,7 @@ Panel {
     anchors.margins: Style.space(2)
     radius: 0
     color: root.isExtended ? Qt.rgba(Color.foreground.r, Color.foreground.g, Color.foreground.b, 0.08) : "transparent"
-    border.color: root.isExtended ? (root.isPaused ? Color.urgent : Color.accent) : "transparent"
+    border.color: root.isExtended ? ((root.isPaused || root.isConnectionError) ? Color.urgent : Color.accent) : "transparent"
     border.width: root.isExtended ? 1 : 0
     visible: root.isExtended
   }
@@ -247,7 +286,7 @@ Panel {
       Text {
         id: statusIconText
         anchors.centerIn: parent
-        text: root.isPaused ? "󰐊" : (root.isBusy ? "󰑐" : "󰏤")
+        text: root.isConnectionError ? "󰑐" : (root.isPaused ? "󰐊" : (root.isBusy ? "󰑐" : "󰏤"))
         font.family: Style.font.family
         font.pixelSize: Style.bar.iconFont
         color: root.stateAccentColor
@@ -273,7 +312,8 @@ Panel {
         anchors.fill: parent
         cursorShape: Qt.PointingHandCursor
         onClicked: {
-          if (root.isRecording) root.sendCommand("pause")
+          if (root.isConnectionError) root.sendCommand("retry-cloud")
+          else if (root.isRecording) root.sendCommand("pause")
           else if (root.isPaused) root.sendCommand("record")
         }
       }
@@ -282,6 +322,7 @@ Panel {
     // 2. Sound Curve / Waveform Canvas
     Canvas {
       id: waveformCanvas
+      visible: !root.isConnectionError
       width: Style.space(80)
       height: root.barSize - Style.space(12)
       anchors.verticalCenter: parent.verticalCenter
@@ -330,18 +371,19 @@ Panel {
       }
     }
 
-    // 3. Elapsed Time Indicator
+    // 3. Elapsed Time / Retry Countdown Indicator
     Text {
       anchors.verticalCenter: parent.verticalCenter
-      text: root.timeStr
+      text: root.isConnectionError ? ("API " + root.retrySeconds + "s") : root.timeStr
       font.family: Style.font.family
       font.pixelSize: Style.font.caption
       font.bold: true
-      color: Color.foreground
+      color: root.isConnectionError ? Color.urgent : Color.foreground
     }
 
     // 4. Send / Finish Dictation Button
     Item {
+      visible: !root.isConnectionError
       width: root.barSize - Style.space(6)
       height: root.barSize - Style.space(6)
       anchors.verticalCenter: parent.verticalCenter
@@ -358,6 +400,28 @@ Panel {
         anchors.fill: parent
         cursorShape: Qt.PointingHandCursor
         onClicked: root.sendCommand("send")
+      }
+    }
+
+    // 4b. Manual Local Fallback Button (only during CONNECTION_ERROR)
+    Item {
+      visible: root.isConnectionError
+      width: root.barSize - Style.space(6)
+      height: root.barSize - Style.space(6)
+      anchors.verticalCenter: parent.verticalCenter
+
+      Text {
+        anchors.centerIn: parent
+        text: "󰌢"
+        font.family: Style.font.family
+        font.pixelSize: Style.font.body
+        color: Color.accent
+      }
+
+      MouseArea {
+        anchors.fill: parent
+        cursorShape: Qt.PointingHandCursor
+        onClicked: root.sendCommand("use-local")
       }
     }
 

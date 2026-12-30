@@ -10,3 +10,5 @@ venv/
 *.pyc
 .vscode/
 AGENTS.md
+CLAUDE.md
+opencode.json

@@ -59,6 +59,36 @@ class TestGeminiLiveEngine(unittest.TestCase):
         self.engine._final_event.set()
         self.assertTrue(self.engine._final_event.is_set())
 
+    def test_cumulative_turn_updates_do_not_duplicate(self):
+        """Cumulative unfinalized input_transcription updates should replace rather than append."""
+        self.engine._handle_input_transcription("Hola", finished=False)
+        res = self.engine._handle_input_transcription("Hola mundo", finished=False)
+        self.assertEqual(res, "Hola mundo")
+
+        final = self.engine._handle_input_transcription("Hola mundo cruel.", finished=True)
+        self.assertEqual(final, "Hola mundo cruel.")
+        self.assertEqual(self.engine.committed_text, "Hola mundo cruel.")
+        self.assertEqual(self.engine.current_turn_text, "")
+
+    def test_overlapping_and_repeated_segments_are_deduplicated(self):
+        """Overlapping tail/head words and exact repeated sentences should not duplicate."""
+        self.engine._handle_input_transcription("Recientemente hemos tenido problemas.", finished=True)
+        # Re-emitted exact duplicate
+        res = self.engine._handle_input_transcription("Recientemente hemos tenido problemas.", finished=True)
+        self.assertEqual(res, "Recientemente hemos tenido problemas.")
+
+        # Overlapping next turn
+        res2 = self.engine._handle_input_transcription("tenido problemas con la calidad.", finished=True)
+        self.assertEqual(res2, "Recientemente hemos tenido problemas. con la calidad.")
+
+    def test_cumulative_smart_revisions_replace_instead_of_appending(self):
+        """Full-session cumulative SMART revisions starting from the beginning must replace, not repeat."""
+        t1 = "Recientemente estuvimos trabajando en una estandarización visual. Así que quedan cosas."
+        t2 = "Recientemente estuvimos trabajando en una estandarización visual. Aún quedan cosas. Hay dos mejoras."
+        self.engine._handle_input_transcription(t1, finished=True)
+        res = self.engine._handle_input_transcription(t2, finished=True)
+        self.assertEqual(res, t2)
+
 
 if __name__ == "__main__":
     unittest.main()

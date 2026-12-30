@@ -8,6 +8,7 @@ Exposes methods and signals on the user session bus for headless external integr
 - ReserveCaptureSession(a{sv} options) -> s session_id
 - ReleaseReservedSession(s session_id)
 - GetStatus() -> s status_json
+- SendMessage(s text, s mode) -> b ok
 
 Signals:
 - SessionStarted(s session_id)
@@ -50,6 +51,11 @@ DBUS_INTROSPECTION_XML = """
     </method>
     <method name="GetStatus">
       <arg type="s" name="status_json" direction="out"/>
+    </method>
+    <method name="SendMessage">
+      <arg type="s" name="text" direction="in"/>
+      <arg type="s" name="mode" direction="in"/>
+      <arg type="b" name="ok" direction="out"/>
     </method>
     <signal name="SessionStarted">
       <arg type="s" name="session_id"/>
@@ -95,6 +101,7 @@ class OpenDictateDBusService:
         on_reserve_capture: Callable[[Dict[str, Any]], str],
         on_release_reserved: Callable[[str], None],
         on_get_status: Callable[[], Dict[str, Any]],
+        on_send_message: Optional[Callable[[str, str], bool]] = None,
     ) -> None:
         self.on_start_capture = on_start_capture
         self.on_stop_capture = on_stop_capture
@@ -102,6 +109,7 @@ class OpenDictateDBusService:
         self.on_reserve_capture = on_reserve_capture
         self.on_release_reserved = on_release_reserved
         self.on_get_status = on_get_status
+        self.on_send_message = on_send_message
 
         self.connection: Optional[Gio.DBusConnection] = None
         self.owner_id: Optional[int] = None
@@ -200,6 +208,13 @@ class OpenDictateDBusService:
                 status_dict = self.on_get_status()
                 status_json = json.dumps(status_dict) if isinstance(status_dict, dict) else str(status_dict)
                 invocation.return_value(GLib.Variant("(s)", (status_json,)))
+
+            elif method_name == "SendMessage":
+                args = parameters.unpack() if parameters else ("", "")
+                text = str(args[0]) if len(args) > 0 else ""
+                mode = str(args[1]) if len(args) > 1 else ""
+                ok = bool(self.on_send_message(text, mode)) if self.on_send_message else False
+                invocation.return_value(GLib.Variant("(b)", (ok,)))
 
             else:
                 invocation.return_error_literal(
